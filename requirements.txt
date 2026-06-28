@@ -1,0 +1,18 @@
+--extra-index-url https://download.pytorch.org/whl/cu118
+-f https://data.pyg.org/whl/torch-2.5.1+cu118.html
+
+torch==2.5.1
+torchvision
+torch_geometric
+torch_scatter
+torch_sparse
+scikit-learn
+tqdm
+numpy
+rdkit
+thop
+shap
+pandas
+scipy
+matplotlib
+seaborn

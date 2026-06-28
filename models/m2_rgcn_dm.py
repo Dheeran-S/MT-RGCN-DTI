@@ -1,0 +1,232 @@
+"""
+models/m2_rgcn_dm.py
+====================
+Self-contained RGCN + DistMult model (our proposed architecture, Model 2).
+
+All internal building blocks (FeatureEncoder, RGCNLayer, RGCN,
+RGCNDecoderAttention, DistMult, UncertaintyWeighting) are defined
+here — no imports from the project's models.py or other model files.
+
+Supports both classification and regression tasks.
+"""
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+# ════════════════════════════════════════════════════════════════
+# Internal building blocks (copied from models.py — no shared ref)
+# ════════════════════════════════════════════════════════════════
+
+class _FeatureEncoder(nn.Module):
+    def __init__(self, in_dim, out_dim, dropout=0.3):
+        super().__init__()
+        self.fc = nn.Linear(in_dim, out_dim)
+        self.bn = nn.BatchNorm1d(out_dim)
+        self.ln = nn.LayerNorm(out_dim)
+        self.dp = dropout
+
+    def forward(self, x):
+        return F.dropout(self.ln(self.bn(F.relu(self.fc(x)))),
+                         self.dp, self.training)
+
+
+class _RGCNLayer(nn.Module):
+    def __init__(self, in_d, out_d, nr, dp=0.3):
+        super().__init__()
+        self.nr = nr
+        self.dp = dp
+        self.W  = nn.Parameter(torch.Tensor(nr, in_d, out_d))
+        self.Ws = nn.Linear(in_d, out_d, bias=True)
+        self.bn = nn.BatchNorm1d(out_d)
+        self.ln = nn.LayerNorm(out_d)
+        nn.init.xavier_uniform_(self.W.data)
+
+    def forward(self, h, eis, nms):
+        agg = self.Ws(h)
+        for r in range(self.nr):
+            ei, nm = eis[r], nms[r]
+            if ei.shape[1] == 0:
+                continue
+            msg = (h[ei[0]] @ self.W[r]) * nm.unsqueeze(1)
+            agg = agg.index_add(0, ei[1], msg)
+        return F.dropout(self.ln(self.bn(F.relu(agg))),
+                         self.dp, self.training)
+
+
+class _RGCN(nn.Module):
+    def __init__(self, in_d, hd, nr, nl=2, dp=0.3):
+        super().__init__()
+        dims = [in_d] + [hd] * nl
+        self.layers = nn.ModuleList(
+            [_RGCNLayer(dims[i], dims[i + 1], nr, dp) for i in range(nl)]
+        )
+
+    def forward(self, h, eis, nms, return_all=False):
+        hiddens = [h]
+        for layer in self.layers:
+            h = layer(h, eis, nms)
+            hiddens.append(h)
+        if return_all:
+            return h, hiddens
+        return h
+
+
+class _RGCNDecoderAttention(nn.Module):
+    """Per-dimension attention gate (HIN-MTDTI style)."""
+    def __init__(self, dim):
+        super().__init__()
+        self.Wh = nn.Linear(dim, dim, bias=False)
+        self.Wt = nn.Linear(dim, dim, bias=False)
+        self.b  = nn.Parameter(torch.zeros(dim))
+
+    def forward(self, h, t):
+        attn = torch.sigmoid(self.Wh(h) + self.Wt(t) + self.b)
+        return h * attn, t * attn, attn
+
+
+class _DistMult_MLP(nn.Module):
+    def __init__(self, dim, nr, task='classification'):
+        super().__init__()
+        self.task = task
+        self.W    = nn.Parameter(torch.Tensor(nr, dim))
+        nn.init.xavier_uniform_(self.W.unsqueeze(0))
+        
+        # 3-Layer MLP to process the interaction vector
+        self.mlp = nn.Sequential(
+            nn.Linear(dim, 256),
+            nn.ReLU(),
+            nn.Dropout(0.2),
+            nn.Linear(256, 128),
+            nn.ReLU(),
+            nn.Dropout(0.2),
+            nn.Linear(128, 1)
+        )
+
+        # Output bias: for regression, init to the label mean for DAVIS/KIBA
+        # Since we use raw labels without scaling, initializing to the approx mean
+        # helps the model converge faster. DAVIS is around 7-8, KIBA is around 11-12.
+        # We can initialize to a sensible mid-point like 0.5 if regression.
+        init_bias = 0.5 if task == 'regression' else 0.0
+        self.out_bias = nn.Parameter(torch.tensor(init_bias))
+
+    def forward(self, h, t, r):
+        # DistMult interaction vector (element-wise)
+        interact = h * self.W[r] * t
+        
+        # Pass through MLP and add output bias
+        s = self.mlp(interact).squeeze(1) + self.out_bias
+        
+        return torch.sigmoid(s) if self.task == 'classification' else s
+
+
+# ════════════════════════════════════════════════════════════════
+# Per-residue sequence attention (visualization branch)
+# ════════════════════════════════════════════════════════════════
+class _ProteinSeqAttn(nn.Module):
+    """Lightweight per-residue cross-attention used ONLY for Fig 12 visualization.
+
+    Drug RGCN embedding serves as the query; integer-encoded protein sequence
+    characters are embedded and processed as keys/values.  Fine-tuned
+    post-hoc (see collect_residue_attention in train.py) to reconstruct
+    RGCN protein embeddings from drug-aware sequence attention — no change
+    to the main DTI scoring path.
+    """
+    def __init__(self, vocab_size=26, embed_dim=32, hidden_dim=64, drug_dim=256):
+        super().__init__()
+        self.emb        = nn.Embedding(vocab_size + 1, embed_dim, padding_idx=0)
+        self.cnn        = nn.Sequential(
+            nn.Conv1d(embed_dim, hidden_dim, kernel_size=7, padding=3), nn.ReLU(),
+            nn.Conv1d(hidden_dim, hidden_dim, kernel_size=5, padding=2), nn.ReLU(),
+        )
+        self.query_proj = nn.Linear(drug_dim,   hidden_dim, bias=False)
+        self.score_proj = nn.Linear(hidden_dim, 1,          bias=False)
+        self.out_proj   = nn.Linear(hidden_dim, drug_dim)
+
+    def forward(self, prot_seq, drug_emb):
+        x    = self.emb(prot_seq)
+        x    = self.cnn(x.transpose(1, 2)).transpose(1, 2)
+        q    = self.query_proj(drug_emb).unsqueeze(1)
+        e    = self.score_proj(torch.tanh(x + q)).squeeze(-1)
+        e    = e.masked_fill(prot_seq == 0, float('-inf'))
+        alpha   = torch.softmax(e, dim=-1)
+        context = self.out_proj((alpha.unsqueeze(-1) * x).sum(1))
+        return alpha, context
+
+
+class UncertaintyWeighting(nn.Module):
+    """Homoscedastic uncertainty multi-task loss weighting (Kendall et al. 2018)."""
+    def __init__(self, n_tasks: int = 3):
+        super().__init__()
+        self.log_vars = nn.Parameter(torch.zeros(n_tasks))
+
+    def forward(self, *losses):
+        return sum(
+            torch.exp(-self.log_vars[i]) * loss + self.log_vars[i]
+            for i, loss in enumerate(losses)
+        )
+
+    @torch.no_grad()
+    def effective_weights(self):
+        return torch.exp(-self.log_vars).cpu().numpy()
+
+
+# ════════════════════════════════════════════════════════════════
+# M2: RGCN + DistMult
+# ════════════════════════════════════════════════════════════════
+
+class M2_RGCN_DM(nn.Module):
+    """
+    RGCN + DistMult decoder with per-dimension attention gate.
+
+    Our proposed Model 2 — self-contained, no shared components
+    with any other model file.
+    """
+    name = "RGCN-DM"
+
+    def __init__(self, din, pin, hd, nr, nl, dp, task='classification'):
+        super().__init__()
+        self.task = task
+        self.hd   = hd
+        self.denc = _FeatureEncoder(din, hd, dp)
+        self.penc = _FeatureEncoder(pin, hd, dp)
+        self.pbn  = nn.BatchNorm1d(hd)
+        self.pln  = nn.LayerNorm(hd)
+        self.rgcn = _RGCN(hd, hd, nr, nl, dp)
+        self.attn_gate = _RGCNDecoderAttention(hd)
+        self.dec  = _DistMult_MLP(hd, nr, task)
+        # Visualization-only branch (fine-tuned post-hoc; does not affect scoring)
+        self.seq_attn = _ProteinSeqAttn(vocab_size=26, embed_dim=32,
+                                        hidden_dim=64, drug_dim=hd)
+
+    def _init_embed(self, P, D, eis, nms):
+        H = torch.cat([self.penc(P), self.denc(D)], dim=0)
+        return self.pln(self.pbn(H))
+
+    def encode(self, P, D, eis, nms):
+        H = self._init_embed(P, D, eis, nms)
+        return self.rgcn(H, eis, nms)
+
+    def encode_all(self, P, D, eis, nms):
+        H = self._init_embed(P, D, eis, nms)
+        final_H, hiddens = self.rgcn(H, eis, nms, return_all=True)
+        return final_H, hiddens
+
+    def forward(self, P, D, eis, nms, hi, ti, r, return_attn=False):
+        H = self.encode(P, D, eis, nms)
+        h_emb, t_emb = H[hi], H[ti]
+        h_g, t_g, attn = self.attn_gate(h_emb, t_emb)
+        score = self.dec(h_g, t_g, r)
+        if return_attn:
+            return score, attn
+        return score
+
+    def residue_attention(self, prot_seqs_t, H, hi):
+        """Per-residue attention using trained RGCN drug embedding as query.
+
+        Called ONLY at visualization time after seq_attn has been fine-tuned.
+        """
+        drug_embs = H[hi]
+        alpha, _ = self.seq_attn(prot_seqs_t, drug_embs)
+        return alpha

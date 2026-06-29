@@ -123,8 +123,6 @@ def load_repo_dataset(name):
 def build_tdc_dataset(name):
     """Build (or restore from cache) processed TDC features WITHOUT scaling.
 
-    Also saves a companion *_seqsmi.pkl file that stores the ordered
-    protein sequences and SMILES strings for use by DeepDTA / GraphDTA.
     """
     proc_cache   = os.path.join(BASE_PATH, "tdc_cache", f"{name.lower()}_processed.pkl")
     seqsmi_cache = os.path.join(BASE_PATH, "tdc_cache", f"{name.lower()}_seqsmi.pkl")
@@ -283,15 +281,6 @@ def load_dataset(name):
         (pa, da, ids, folds, P, D, K), task, None, None
     For TDC datasets (regression):
         tuple, task, y_min, y_max
-
-    Scale convention (matching DeepDTA / GraphDTA / HIN-MTDTI papers):
-      DAVIS : y_min/y_max passed → MSE reported on pKd scale [5, 10.8]
-              Published DeepDTA MSE ≈ 0.261
-      KIBA  : y_min/y_max passed → MSE reported on original KIBA score scale [0, ~17.2]
-              Published DeepDTA MSE ≈ 0.194, GraphDTA ≈ 0.139
-              (Normalized [0,1] MSE × (y_max−y_min)² gives the original-scale MSE.
-               Reporting on normalized scale gives ~0.002, which is misleadingly
-               lower than the fully-trained published numbers.)
     """
     cfg = DATASET_CONFIGS[name]
     if cfg["source"] == "repo":
@@ -311,8 +300,6 @@ def build_adjs(drug_arr, protein_arr, tr_pairs, tr_labels, P, D, K, task, sim_th
     if task == "classification":
         pos_mask = tr_labels > 0.5
     else:
-        # Use top-20% as positives — guarantees a non-empty DTI edge set
-        # even when labels are skewed (e.g. Davis where median-split ≈ 0 edges).
         pos_mask = tr_labels > np.quantile(tr_labels, 0.8)
 
     dti_r, dti_c = [], []
